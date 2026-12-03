@@ -300,7 +300,6 @@
         const isNorthern = bandLetter >= 'N';
         const bandMinLat = bandBounds[0];
         const bandMaxLat = bandBounds[1];
-        const bandMidLat = (bandMinLat + bandMaxLat) / 2;
 
         let minNorthingBand;
         let maxNorthingBand;
@@ -317,20 +316,21 @@
 
         let chosenNorthing = null;
         let chosenPt = null;
-        let fallbackNorthing = null;
-        let fallbackPt = null;
-        let fallbackDist = Infinity;
 
         for (let cIdx = minC; cIdx <= maxC; cIdx++) {
-          const candidateNorthing = cIdx * cycleHeight + baseNorthingInCycle + nWithin100k;
-          const pt = utmToLatLon(easting, candidateNorthing, zone, isNorthern);
+          let candidateNorthing = cIdx * cycleHeight + baseNorthingInCycle + nWithin100k;
+          let pt = utmToLatLon(easting, candidateNorthing, zone, isNorthern);
           if (!pt) continue;
 
-          const distToMid = Math.abs(pt.lat - bandMidLat);
-          if (distToMid < fallbackDist) {
-            fallbackDist = distToMid;
-            fallbackNorthing = candidateNorthing;
-            fallbackPt = pt;
+          // Якщо для поясу T / U (зони 34..38) точка падає південніше 44.5° (наприклад, у бік Туреччини),
+          // підтягуємо northing на +1 000 000 м у межах України
+          if (isNorthern && zone >= 34 && zone <= 38 && (bandLetter === 'T' || bandLetter === 'U') && pt.lat < 44.5) {
+            const shiftedNorthing = candidateNorthing + 1000000.0;
+            const shiftedPt = utmToLatLon(easting, shiftedNorthing, zone, isNorthern);
+            if (shiftedPt && shiftedPt.lat >= 44.5 && shiftedPt.lat <= 53.5) {
+              candidateNorthing = shiftedNorthing;
+              pt = shiftedPt;
+            }
           }
 
           if (
@@ -345,14 +345,12 @@
           }
         }
 
-        const finalNorthing = chosenNorthing !== null ? chosenNorthing : fallbackNorthing;
-        const finalPt = chosenPt || fallbackPt;
-        if (!finalPt) return null;
+        if (!chosenPt) return null;
 
         return {
-          lat: finalPt.lat,
-          lon: finalPt.lon,
-          utmInfo: 'UTM ' + zone + (isNorthern ? 'N' : 'S') + ' E:' + Math.round(easting) + ' N:' + Math.round(finalNorthing)
+          lat: chosenPt.lat,
+          lon: chosenPt.lon,
+          utmInfo: 'UTM ' + zone + (isNorthern ? 'N' : 'S') + ' E:' + Math.round(easting) + ' N:' + Math.round(chosenNorthing)
         };
       }
 
