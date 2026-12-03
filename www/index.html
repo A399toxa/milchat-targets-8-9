@@ -193,6 +193,50 @@
           .replace(/'/g, '&apos;');
       }
 
+      // Межі широтних поясів MGRS (C..X): [minLat, maxLat]
+      const MGRS_BAND_BOUNDS = {
+        C: [-80, -72],
+        D: [-72, -64],
+        E: [-64, -56],
+        F: [-56, -48],
+        G: [-48, -40],
+        H: [-40, -32],
+        J: [-32, -24],
+        K: [-24, -16],
+        L: [-16, -8],
+        M: [-8, 0],
+        N: [0, 8],
+        P: [8, 16],
+        Q: [16, 24],
+        R: [24, 32],
+        S: [32, 40],
+        T: [40, 48],
+        U: [48, 56],
+        V: [56, 64],
+        W: [64, 72],
+        X: [72, 84]
+      };
+
+      // Довжина меридіана від екватора до широти lat (в метрах, WGS84)
+      function meridianArcLength(latDeg) {
+        const a = 6378137.0;
+        const f = 1 / 298.257223563;
+        const e2 = 2 * f - f * f;
+        const phi = (latDeg * Math.PI) / 180;
+
+        const A0 = 1 - e2 / 4 - (3 * e2 * e2) / 64 - (5 * Math.pow(e2, 3)) / 256;
+        const A2 = (3 / 8) * (e2 + (e2 * e2) / 4 + (15 * Math.pow(e2, 3)) / 128);
+        const A4 = (15 / 256) * (e2 * e2 + (3 * Math.pow(e2, 3)) / 4);
+        const A6 = (35 / 3072) * Math.pow(e2, 3);
+
+        return a * (
+          A0 * phi
+          - A2 * Math.sin(2 * phi)
+          + A4 * Math.sin(4 * phi)
+          - A6 * Math.sin(6 * phi)
+        );
+      }
+
       // --- Конвертер MGRS -> WGS84 (lat, lon) ---
       function mgrsToLatLon(mgrsStr) {
         const clean = mgrsStr
@@ -212,6 +256,9 @@
         const bandLetter = m[2];
         const colLetter = m[3];
         const rowLetter = m[4];
+
+        const bandBounds = MGRS_BAND_BOUNDS[bandLetter];
+        if (!bandBounds) return null;
 
         const halfLen = digits.length / 2;
         const scale = Math.pow(10, 5 - halfLen);
@@ -234,29 +281,47 @@
         const rowIndexInCycle = rowLettersCycle.indexOf(rowLetter);
         if (rowIndexInCycle === -1) return null;
 
-        const bandLetters = 'CDEFGHJKLMNPQRSTUVWX';
-        const bandIndex = bandLetters.indexOf(bandLetter);
-        if (bandIndex === -1) return null;
-
-        const bandApproxLat = -80 + bandIndex * 8 + 4;
-        const approxNorthing = bandApproxLat >= 0
-          ? Math.max(0, (bandApproxLat * 111320) - 500000)
-          : Math.max(0, 10000000 + bandApproxLat * 111320);
-
-        const cycleHeight = 2000000;
-        const oddZoneOffset = (zone % 2 === 0) ? 500000 : 0;
-        const baseNorthingInCycle = ((rowIndexInCycle * 100000 + oddZoneOffset) % cycleHeight + cycleHeight) % cycleHeight;
-
-        let northing = Math.floor(approxNorthing / cycleHeight) * cycleHeight + baseNorthingInCycle + nWithin100k;
-        while (northing - approxNorthing > cycleHeight / 2) {
-          northing -= cycleHeight;
-        }
-        while (approxNorthing - northing > cycleHeight / 2) {
-          northing += cycleHeight;
-        }
+        const k0 = 0.9996;
+        const cycleHeight = 2000000.0;
+        const oddZoneOffset = (zone % 2 === 0) ? 500000.0 : 0.0;
+        const baseNorthingInCycle = (((rowIndexInCycle * 100000.0 + oddZoneOffset) % cycleHeight) + cycleHeight) % cycleHeight;
 
         const isNorthern = bandLetter >= 'N';
-        return utmToLatLon(easting, northing, zone, isNorthern);
+        const bandMinLat = bandBounds[0];
+        const bandMaxLat = bandBounds[1];
+
+        // Мінімальний і максимальний northing у межах широтного поясу
+        let minNorthingBand;
+        let maxNorthingBand;
+        if (isNorthern) {
+          minNorthingBand = meridianArcLength(Math.max(0, bandMinLat)) * k0;
+          maxNorthingBand = meridianArcLength(bandMaxLat) * k0;
+        } else {
+          minNorthingBand = 10000000.0 - Math.abs(meridianArcLength(bandMinLat)) * k0;
+          maxNorthingBand = 10000000.0 - Math.abs(meridianArcLength(Math.min(0, bandMaxLat))) * k0;
+        }
+
+        const firstCycleIndex = Math.floor((minNorthingBand - 150000.0) / cycleHeight);
+        const lastCycleIndex = Math.ceil((maxNorthingBand + 150000.0) / cycleHeight);
+
+        let bestPt = null;
+        for (let cIdx = firstCycleIndex; cIdx <= lastCycleIndex; cIdx++) {
+          const candidateNorthing = cIdx * cycleHeight + baseNorthingInCycle + nWithin100k;
+          if (candidateNorthing < minNorthingBand - 150000.0 || candidateNorthing > maxNorthingBand + 150000.0) {
+            continue;
+          }
+          const pt = utmToLatLon(easting, candidateNorthing, zone, isNorthern);
+          if (!pt) continue;
+
+          if (pt.lat >= bandMinLat - 1.5 && pt.lat <= bandMaxLat + 1.5) {
+            bestPt = pt;
+            if (pt.lat >= bandMinLat - 0.1 && pt.lat <= bandMaxLat + 0.1) {
+              return pt;
+            }
+          }
+        }
+
+        return bestPt;
       }
 
       function utmToLatLon(easting, northing, zone, isNorthern) {
@@ -494,7 +559,6 @@
             return;
           }
 
-          // Підпис або заголовок секції над координатами
           if (!/^[\(\)\[\],;\s]+$/.test(line)) {
             headerContext = headerContext
               ? (headerContext.endsWith(':') ? headerContext + ' ' + line : line)
