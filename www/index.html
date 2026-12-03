@@ -184,6 +184,7 @@
       const kmlOutput = document.getElementById('kmlOutput');
 
       let parsedPoints = [];
+      let skippedCount = 0;
 
       function setStatus(msg) {
         statusBox.textContent = msg;
@@ -198,7 +199,6 @@
           .replace(/'/g, '&apos;');
       }
 
-      // Межі широтних поясів MGRS (C..X): [minLat, maxLat]
       const MGRS_BAND_BOUNDS = {
         C: [-80, -72],
         D: [-72, -64],
@@ -253,7 +253,6 @@
         return parts.join('');
       }
 
-      // --- Конвертер MGRS -> UTM / WGS84 (lat, lon) ---
       function mgrsToLatLon(mgrsStr) {
         const clean = mgrsStr.toUpperCase().trim();
         const m = clean.match(/^(\d{1,2})\s*([C-HJ-NP-X])\s*([A-HJ-NP-Z])\s*([A-HJ-V])\s*(.+)$/);
@@ -301,6 +300,7 @@
         const isNorthern = bandLetter >= 'N';
         const bandMinLat = bandBounds[0];
         const bandMaxLat = bandBounds[1];
+        const bandMidLat = (bandMinLat + bandMaxLat) / 2;
 
         let minNorthingBand;
         let maxNorthingBand;
@@ -312,34 +312,47 @@
           maxNorthingBand = 10000000.0 - Math.abs(meridianArcLength(Math.min(0, bandMaxLat))) * k0;
         }
 
-        // Шукаємо найближчий до нижньої межі поясу валідний northing
-        const minC = Math.floor((minNorthingBand - 150000.0) / cycleHeight);
-        const maxC = Math.ceil((maxNorthingBand + 150000.0) / cycleHeight);
+        const minC = Math.floor((minNorthingBand - 200000.0) / cycleHeight);
+        const maxC = Math.ceil((maxNorthingBand + 200000.0) / cycleHeight);
 
         let chosenNorthing = null;
         let chosenPt = null;
+        let fallbackNorthing = null;
+        let fallbackPt = null;
+        let fallbackDist = Infinity;
 
         for (let cIdx = minC; cIdx <= maxC; cIdx++) {
           const candidateNorthing = cIdx * cycleHeight + baseNorthingInCycle + nWithin100k;
-          if (candidateNorthing < minNorthingBand - 120000.0 || candidateNorthing > maxNorthingBand + 120000.0) {
-            continue;
-          }
           const pt = utmToLatLon(easting, candidateNorthing, zone, isNorthern);
           if (!pt) continue;
 
-          if (pt.lat >= bandMinLat - 1.0 && pt.lat <= bandMaxLat + 1.0) {
+          const distToMid = Math.abs(pt.lat - bandMidLat);
+          if (distToMid < fallbackDist) {
+            fallbackDist = distToMid;
+            fallbackNorthing = candidateNorthing;
+            fallbackPt = pt;
+          }
+
+          if (
+            candidateNorthing >= minNorthingBand - 150000.0 &&
+            candidateNorthing <= maxNorthingBand + 150000.0 &&
+            pt.lat >= bandMinLat - 1.5 &&
+            pt.lat <= bandMaxLat + 1.5
+          ) {
             chosenNorthing = candidateNorthing;
             chosenPt = pt;
             break;
           }
         }
 
-        if (!chosenPt) return null;
+        const finalNorthing = chosenNorthing !== null ? chosenNorthing : fallbackNorthing;
+        const finalPt = chosenPt || fallbackPt;
+        if (!finalPt) return null;
 
         return {
-          lat: chosenPt.lat,
-          lon: chosenPt.lon,
-          utmInfo: 'UTM ' + zone + (isNorthern ? 'N' : 'S') + ' E:' + Math.round(easting) + ' N:' + Math.round(chosenNorthing)
+          lat: finalPt.lat,
+          lon: finalPt.lon,
+          utmInfo: 'UTM ' + zone + (isNorthern ? 'N' : 'S') + ' E:' + Math.round(easting) + ' N:' + Math.round(finalNorthing)
         };
       }
 
@@ -431,6 +444,7 @@
       function extractAllCoordsFromLine(line) {
         const foundItems = [];
         const occupied = [];
+        let lineSkipped = 0;
 
         function overlaps(start, end) {
           return occupied.some((r) => start < r.end && end > r.start);
@@ -440,7 +454,6 @@
           occupied.push({ start: start, end: end });
         }
 
-        // 1. MGRS
         const mgrsGlobal = /(?:^|[^A-Za-z0-9])(\d{1,2}\s*[c-hj-np-x]\s*[a-hj-np-z]\s*[a-hj-v]\s*(?:\d{1,5}\s+\d{1,5}|\d{4,10}))(?=$|[^A-Za-z0-9])/gi;
         let m;
         while ((m = mgrsGlobal.exec(line)) !== null) {
@@ -449,9 +462,9 @@
           const end = start + rawMgrs.length;
           if (overlaps(start, end)) continue;
 
+          markRange(start, end);
           const converted = mgrsToLatLon(rawMgrs);
           if (converted) {
-            markRange(start, end);
             foundItems.push({
               start: start,
               end: end,
@@ -461,10 +474,11 @@
               matchedText: rawMgrs,
               format: 'MGRS'
             });
+          } else {
+            lineSkipped += 1;
           }
         }
 
-        // 2. DMS
         const dmsGlobal = /([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?/g;
         while ((m = dmsGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -487,7 +501,6 @@
           }
         }
 
-        // 3. DDM
         const ddmGlobal = /([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?/g;
         while ((m = ddmGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -510,7 +523,6 @@
           }
         }
 
-        // 4. DD
         const ddGlobal = /(-?\d{1,2}\.\d{3,})\s*[,;\s]\s*(-?\d{1,3}\.\d{3,})/g;
         while ((m = ddGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -534,7 +546,7 @@
         }
 
         foundItems.sort((a, b) => a.start - b.start);
-        return foundItems;
+        return { items: foundItems, skipped: lineSkipped };
       }
 
       function cleanTitleCandidate(str) {
@@ -547,12 +559,16 @@
         const lines = text.split(/\r?\n/);
         const results = [];
         let headerContext = '';
+        skippedCount = 0;
 
         lines.forEach((rawLine) => {
           const line = rawLine.trim();
           if (!line) return;
 
-          const coords = extractAllCoordsFromLine(line);
+          const extracted = extractAllCoordsFromLine(line);
+          skippedCount += extracted.skipped;
+          const coords = extracted.items;
+
           if (coords.length > 0) {
             const lineWithoutCoords = cleanTitleCandidate(
               coords.reduce((acc, item) => acc.replace(item.matchedText, ' '), line)
@@ -719,7 +735,8 @@
         parsedPoints = parseCoordinatesFromText(rawInput.value);
         renderPoints();
         if (parsedPoints.length > 0) {
-          setStatus('Розпізнано точок: ' + parsedPoints.length + '. KML оновлено — можна зберігати або прибрати дублікати.');
+          const skipNote = skippedCount > 0 ? ' Пропущено неформатних фрагментів: ' + skippedCount + '.' : '';
+          setStatus('Розпізнано точок: ' + parsedPoints.length + '.' + skipNote + ' KML оновлено.');
         } else {
           setStatus('Координати не знайдено. Перевір формат (DD, DDM, DMS або MGRS).');
         }
@@ -820,6 +837,7 @@
       clearBtn.addEventListener('click', function () {
         rawInput.value = '';
         parsedPoints = [];
+        skippedCount = 0;
         renderPoints();
         setStatus('Поля очищено.');
       });
