@@ -125,6 +125,11 @@
       margin-left: 6px;
       vertical-align: middle;
     }
+    .utm-note {
+      color: #8fa3b8;
+      font-size: 12px;
+      font-family: monospace;
+    }
     .kml-box {
       min-height: 120px;
       font-size: 12px;
@@ -217,7 +222,6 @@
         X: [72, 84]
       };
 
-      // Довжина меридіана від екватора до широти lat (в метрах, WGS84)
       function meridianArcLength(latDeg) {
         const a = 6378137.0;
         const f = 1 / 298.257223563;
@@ -237,18 +241,26 @@
         );
       }
 
-      // --- Конвертер MGRS -> WGS84 (lat, lon) ---
-      function mgrsToLatLon(mgrsStr) {
-        const clean = mgrsStr
-          .toUpperCase()
-          .replace(/\s+/g, '')
-          .trim();
+      function normalizeMgrsDigits(rawDigitsPart) {
+        const trimmed = rawDigitsPart.trim();
+        const parts = trimmed.split(/\s+/);
+        if (parts.length === 2) {
+          const targetLen = Math.max(parts[0].length, parts[1].length);
+          const eStr = parts[0].padStart(targetLen, '0');
+          const nStr = parts[1].padStart(targetLen, '0');
+          return eStr + nStr;
+        }
+        return parts.join('');
+      }
 
-        const m = clean.match(/^(\d{1,2})([C-HJ-NP-X])([A-HJ-NP-Z])([A-HJ-V])(\d{2,10})$/);
+      // --- Конвертер MGRS -> UTM / WGS84 (lat, lon) ---
+      function mgrsToLatLon(mgrsStr) {
+        const clean = mgrsStr.toUpperCase().trim();
+        const m = clean.match(/^(\d{1,2})\s*([C-HJ-NP-X])\s*([A-HJ-NP-Z])\s*([A-HJ-V])\s*(.+)$/);
         if (!m) return null;
 
-        const digits = m[5];
-        if (digits.length % 2 !== 0) return null;
+        const digits = normalizeMgrsDigits(m[5]);
+        if (!/^\d{2,10}$/.test(digits) || digits.length % 2 !== 0) return null;
 
         const zone = parseInt(m[1], 10);
         if (zone < 1 || zone > 60) return null;
@@ -290,7 +302,6 @@
         const bandMinLat = bandBounds[0];
         const bandMaxLat = bandBounds[1];
 
-        // Мінімальний і максимальний northing у межах широтного поясу
         let minNorthingBand;
         let maxNorthingBand;
         if (isNorthern) {
@@ -301,27 +312,35 @@
           maxNorthingBand = 10000000.0 - Math.abs(meridianArcLength(Math.min(0, bandMaxLat))) * k0;
         }
 
-        const firstCycleIndex = Math.floor((minNorthingBand - 150000.0) / cycleHeight);
-        const lastCycleIndex = Math.ceil((maxNorthingBand + 150000.0) / cycleHeight);
+        // Шукаємо найближчий до нижньої межі поясу валідний northing
+        const minC = Math.floor((minNorthingBand - 150000.0) / cycleHeight);
+        const maxC = Math.ceil((maxNorthingBand + 150000.0) / cycleHeight);
 
-        let bestPt = null;
-        for (let cIdx = firstCycleIndex; cIdx <= lastCycleIndex; cIdx++) {
+        let chosenNorthing = null;
+        let chosenPt = null;
+
+        for (let cIdx = minC; cIdx <= maxC; cIdx++) {
           const candidateNorthing = cIdx * cycleHeight + baseNorthingInCycle + nWithin100k;
-          if (candidateNorthing < minNorthingBand - 150000.0 || candidateNorthing > maxNorthingBand + 150000.0) {
+          if (candidateNorthing < minNorthingBand - 120000.0 || candidateNorthing > maxNorthingBand + 120000.0) {
             continue;
           }
           const pt = utmToLatLon(easting, candidateNorthing, zone, isNorthern);
           if (!pt) continue;
 
-          if (pt.lat >= bandMinLat - 1.5 && pt.lat <= bandMaxLat + 1.5) {
-            bestPt = pt;
-            if (pt.lat >= bandMinLat - 0.1 && pt.lat <= bandMaxLat + 0.1) {
-              return pt;
-            }
+          if (pt.lat >= bandMinLat - 1.0 && pt.lat <= bandMaxLat + 1.0) {
+            chosenNorthing = candidateNorthing;
+            chosenPt = pt;
+            break;
           }
         }
 
-        return bestPt;
+        if (!chosenPt) return null;
+
+        return {
+          lat: chosenPt.lat,
+          lon: chosenPt.lon,
+          utmInfo: 'UTM ' + zone + (isNorthern ? 'N' : 'S') + ' E:' + Math.round(easting) + ' N:' + Math.round(chosenNorthing)
+        };
       }
 
       function utmToLatLon(easting, northing, zone, isNorthern) {
@@ -421,8 +440,8 @@
           occupied.push({ start: start, end: end });
         }
 
-        // 1. MGRS (наприклад: 37U BR 95463 52865, 36t yu 15246 16555, 36TYU1713917385)
-        const mgrsGlobal = /(?:^|[^A-Za-z0-9])(\d{1,2}\s*[c-hj-np-x]\s*[a-hj-np-z]\s*[a-hj-v]\s*(?:\d{2,5}\s+\d{2,5}|\d{4,10}))(?=$|[^A-Za-z0-9])/gi;
+        // 1. MGRS
+        const mgrsGlobal = /(?:^|[^A-Za-z0-9])(\d{1,2}\s*[c-hj-np-x]\s*[a-hj-np-z]\s*[a-hj-v]\s*(?:\d{1,5}\s+\d{1,5}|\d{4,10}))(?=$|[^A-Za-z0-9])/gi;
         let m;
         while ((m = mgrsGlobal.exec(line)) !== null) {
           const rawMgrs = m[1];
@@ -438,13 +457,14 @@
               end: end,
               lat: converted.lat,
               lon: converted.lon,
+              utmInfo: converted.utmInfo || '',
               matchedText: rawMgrs,
               format: 'MGRS'
             });
           }
         }
 
-        // 2. DMS: 48°35'30.3"N 35°19'50.4"E
+        // 2. DMS
         const dmsGlobal = /([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?/g;
         while ((m = dmsGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -460,13 +480,14 @@
               end: end,
               lat: lat,
               lon: lon,
+              utmInfo: '',
               matchedText: m[0],
               format: 'DMS'
             });
           }
         }
 
-        // 3. DDM: 48°35.505'N 35°19.839'E
+        // 3. DDM
         const ddmGlobal = /([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?/g;
         while ((m = ddmGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -482,13 +503,14 @@
               end: end,
               lat: lat,
               lon: lon,
+              utmInfo: '',
               matchedText: m[0],
               format: 'DDM'
             });
           }
         }
 
-        // 4. DD: 48.5917546, 35.3306532
+        // 4. DD
         const ddGlobal = /(-?\d{1,2}\.\d{3,})\s*[,;\s]\s*(-?\d{1,3}\.\d{3,})/g;
         while ((m = ddGlobal.exec(line)) !== null) {
           const start = m.index;
@@ -504,6 +526,7 @@
               end: end,
               lat: lat,
               lon: lon,
+              utmInfo: '',
               matchedText: m[0],
               format: 'DD'
             });
@@ -552,6 +575,7 @@
                 title: title,
                 lat: Number(found.lat.toFixed(6)),
                 lon: Number(found.lon.toFixed(6)),
+                utmInfo: found.utmInfo || '',
                 format: found.format,
                 raw: line
               });
@@ -575,6 +599,7 @@
           title: p.title,
           lat: p.lat,
           lon: p.lon,
+          utmInfo: p.utmInfo || '',
           format: p.format || 'DD',
           raw: p.raw
         }));
@@ -606,7 +631,7 @@
           return [
             '    <Placemark>',
             '      <name>' + escapeXml(p.index + '. ' + p.title) + '</name>',
-            '      <description>' + escapeXml(p.raw) + '</description>',
+            '      <description>' + escapeXml(p.raw + (p.utmInfo ? ' [' + p.utmInfo + ']' : '')) + '</description>',
             '      <Point>',
             '        <coordinates>' + p.lon + ',' + p.lat + ',0</coordinates>',
             '      </Point>',
@@ -636,7 +661,9 @@
         pointsList.innerHTML = parsedPoints.map((p) => (
           '<div class="point-item"><strong>' + p.index + '. ' + escapeXml(p.title) + '</strong>' +
           '<span class="fmt-badge">' + escapeXml(p.format || 'DD') + '</span><br>' +
-          'Широта: ' + p.lat + ' | Довгота: ' + p.lon + '</div>'
+          'Широта: ' + p.lat + ' | Довгота: ' + p.lon +
+          (p.utmInfo ? '<br><span class="utm-note">' + escapeXml(p.utmInfo) + '</span>' : '') +
+          '</div>'
         )).join('');
 
         kmlOutput.value = buildKml(parsedPoints, routeNameInput.value.trim());
