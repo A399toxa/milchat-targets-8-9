@@ -84,6 +84,10 @@
       background-color: #2563eb;
       color: #ffffff;
     }
+    .btn-warning {
+      background-color: #9a5b13;
+      color: #ffffff;
+    }
     .btn-success {
       background-color: #1f7a46;
       color: #ffffff;
@@ -122,15 +126,16 @@
   <div class="wrap">
     <div class="card">
       <div class="title">MilChat KML Експортер</div>
-      <div class="subtitle">Встав текст із координатами, розпізнай точки та збережи KML у пам'ять пристрою</div>
+      <div class="subtitle">Встав текст із координатами, розпізнай точки, відсій дублікати та збережи KML</div>
 
       <label class="label" for="routeName">Назва маршруту / групи</label>
       <input id="routeName" type="text" value="MilChat Targets" />
 
       <label class="label" for="rawInput">Вхідний текст</label>
-      <textarea id="rawInput" placeholder="Встав текст із координатами..."></textarea>
+      <textarea id="rawInput" placeholder="Встав текст із координатами (DD, DDM або DMS)..."></textarea>
 
       <button id="parseBtn" class="btn btn-primary" type="button">Розпізнати точки за послідовністю</button>
+      <button id="dedupBtn" class="btn btn-warning" type="button">Прибрати дублікати координат</button>
       <button id="exportBtn" class="btn btn-success" type="button">Зберегти / Експортувати KML</button>
       <button id="copyKmlBtn" class="btn btn-secondary" type="button">Скопіювати KML-текст</button>
       <button id="clearBtn" class="btn btn-secondary" type="button">Очистити</button>
@@ -154,6 +159,7 @@
       const rawInput = document.getElementById('rawInput');
       const routeNameInput = document.getElementById('routeName');
       const parseBtn = document.getElementById('parseBtn');
+      const dedupBtn = document.getElementById('dedupBtn');
       const exportBtn = document.getElementById('exportBtn');
       const copyKmlBtn = document.getElementById('copyKmlBtn');
       const clearBtn = document.getElementById('clearBtn');
@@ -177,9 +183,78 @@
           .replace(/'/g, '&apos;');
       }
 
+      function parseSingleCoord(token) {
+        const cleaned = token.trim().replace(',', '.');
+        const hemiMatch = cleaned.match(/^([NnSsEeWwПпПдПнСхЗх])?\s*([+-]?\d+(?:\.\d+)?)\s*([NnSsEeWwПпПдПнСхЗх])?$/);
+        if (!hemiMatch) return null;
+
+        let val = parseFloat(hemiMatch[2]);
+        if (Number.isNaN(val)) return null;
+
+        const hemi = (hemiMatch[1] || hemiMatch[3] || '').toUpperCase();
+        if (hemi === 'S' || hemi === 'W' || hemi === 'ПД' || hemi === 'ЗХ') {
+          val = -Math.abs(val);
+        }
+        return val;
+      }
+
+      function dmsToDd(deg, min, sec, hemi) {
+        let dd = Math.abs(parseFloat(deg)) + (parseFloat(min || 0) / 60) + (parseFloat(sec || 0) / 3600);
+        const h = (hemi || '').toUpperCase();
+        if (h === 'S' || h === 'W' || parseFloat(deg) < 0) {
+          dd = -dd;
+        }
+        return dd;
+      }
+
+      function ddmToDd(deg, min, hemi) {
+        let dd = Math.abs(parseFloat(deg)) + (parseFloat(min || 0) / 60);
+        const h = (hemi || '').toUpperCase();
+        if (h === 'S' || h === 'W' || parseFloat(deg) < 0) {
+          dd = -dd;
+        }
+        return dd;
+      }
+
+      function extractLatLon(line) {
+        // 1. Формат DMS: 48°35'30.3"N 35°19'50.4"E (або через пробіли)
+        const dmsRegex = /([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2})['′:\s]+(\d{1,2}(?:[.,]\d+)?)[″"\s]*([NnSsEeWw])?/;
+        const dmsMatch = line.match(dmsRegex);
+        if (dmsMatch) {
+          const lat = dmsToDd(dmsMatch[1], dmsMatch[2], dmsMatch[3].replace(',', '.'), dmsMatch[4] || 'N');
+          const lon = dmsToDd(dmsMatch[5], dmsMatch[6], dmsMatch[7].replace(',', '.'), dmsMatch[8] || 'E');
+          if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+            return { lat: lat, lon: lon, matchedText: dmsMatch[0] };
+          }
+        }
+
+        // 2. Формат DDM: 48°35.505'N 35°19.839'E
+        const ddmRegex = /([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?[,;\s]+([+-]?\d{1,3})[°:\s]+(\d{1,2}(?:[.,]\d+)?)['′\s]*([NnSsEeWw])?/;
+        const ddmMatch = line.match(ddmRegex);
+        if (ddmMatch) {
+          const lat = ddmToDd(ddmMatch[1], ddmMatch[2].replace(',', '.'), ddmMatch[3] || 'N');
+          const lon = ddmToDd(ddmMatch[4], ddmMatch[5].replace(',', '.'), ddmMatch[6] || 'E');
+          if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+            return { lat: lat, lon: lon, matchedText: ddmMatch[0] };
+          }
+        }
+
+        // 3. Формат DD: 48.5917546, 35.3306532
+        const ddRegex = /(-?\d{1,2}\.\d{3,})\s*[,;\s]\s*(-?\d{1,3}\.\d{3,})/;
+        const ddMatch = line.match(ddRegex);
+        if (ddMatch) {
+          const lat = parseSingleCoord(ddMatch[1]);
+          const lon = parseSingleCoord(ddMatch[2]);
+          if (lat !== null && lon !== null && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+            return { lat: lat, lon: lon, matchedText: ddMatch[0] };
+          }
+        }
+
+        return null;
+      }
+
       function parseCoordinatesFromText(text) {
         const lines = text.split(/\r?\n/);
-        const coordRegex = /(-?\d{1,2}\.\d{3,})\s*[,;\s]\s*(-?\d{1,3}\.\d{3,})/;
         const results = [];
         let currentContext = '';
 
@@ -187,28 +262,55 @@
           const line = rawLine.trim();
           if (!line) return;
 
-          const match = line.match(coordRegex);
-          if (match) {
-            const lat = parseFloat(match[1]);
-            const lon = parseFloat(match[2]);
-            if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
-              const labelPart = line.replace(match[0], '').trim();
-              const title = labelPart || currentContext || ('Точка ' + (results.length + 1));
-              results.push({
-                index: results.length + 1,
-                title: title,
-                lat: lat,
-                lon: lon,
-                raw: line
-              });
-              return;
-            }
+          const found = extractLatLon(line);
+          if (found) {
+            const labelPart = line.replace(found.matchedText, '').replace(/^[,;\-\s]+|[,;\-\s]+$/g, '').trim();
+            const title = labelPart || currentContext || ('Точка ' + (results.length + 1));
+            results.push({
+              index: results.length + 1,
+              title: title,
+              lat: Number(found.lat.toFixed(6)),
+              lon: Number(found.lon.toFixed(6)),
+              raw: line
+            });
+            return;
           }
 
           currentContext = line;
         });
 
         return results;
+      }
+
+      function renumberPoints(points) {
+        return points.map((p, idx) => ({
+          index: idx + 1,
+          title: p.title,
+          lat: p.lat,
+          lon: p.lon,
+          raw: p.raw
+        }));
+      }
+
+      function deduplicatePoints(points) {
+        const seen = new Set();
+        const unique = [];
+        let removed = 0;
+
+        points.forEach((p) => {
+          const key = Number(p.lat).toFixed(5) + ',' + Number(p.lon).toFixed(5);
+          if (seen.has(key)) {
+            removed += 1;
+            return;
+          }
+          seen.add(key);
+          unique.push(p);
+        });
+
+        return {
+          points: renumberPoints(unique),
+          removed: removed
+        };
       }
 
       function buildKml(points, docName) {
@@ -301,9 +403,29 @@
         parsedPoints = parseCoordinatesFromText(rawInput.value);
         renderPoints();
         if (parsedPoints.length > 0) {
-          setStatus('Розпізнано точок: ' + parsedPoints.length + '. Можна зберігати або копіювати KML.');
+          setStatus('Розпізнано точок: ' + parsedPoints.length + '. Можна прибрати дублікати або зберегти KML.');
         } else {
-          setStatus('Координати не знайдено. Перевір формат (наприклад: 48.5917546, 35.3306532).');
+          setStatus('Координати не знайдено. Перевір формат (DD, DDM або DMS).');
+        }
+      });
+
+      dedupBtn.addEventListener('click', function () {
+        if (!parsedPoints.length) {
+          parsedPoints = parseCoordinatesFromText(rawInput.value);
+        }
+        if (!parsedPoints.length) {
+          setStatus('Немає точок для перевірки дублікатів.');
+          return;
+        }
+
+        const deduped = deduplicatePoints(parsedPoints);
+        parsedPoints = deduped.points;
+        renderPoints();
+
+        if (deduped.removed > 0) {
+          setStatus('Відсіяно дублікатів: ' + deduped.removed + '. Залишилось унікальних точок: ' + parsedPoints.length + '.');
+        } else {
+          setStatus('Дублікатів не знайдено. Усіх точок унікальних: ' + parsedPoints.length + '.');
         }
       });
 
